@@ -40,6 +40,16 @@ export const TOOLS: ToolDefinition[] = [
     offline: true,
   },
   {
+    id: 'organize-pdf',
+    title: 'Organize PDF Pages',
+    description:
+      'Rotate, reorder, or delete individual PDF pages with live page thumbnails.',
+    path: '/organize-pdf',
+    category: 'pdf-image',
+    offline: true,
+    badge: 'New',
+  },
+  {
     id: 'jpg-to-pdf',
     title: 'JPG to PDF',
     description:
@@ -91,6 +101,16 @@ export const TOOLS: ToolDefinition[] = [
     description:
       'Batch compress JPG, PNG, and WebP images with custom quality and max dimensions.',
     path: '/compress-image',
+    category: 'pdf-image',
+    offline: true,
+    badge: 'New',
+  },
+  {
+    id: 'image-converter',
+    title: 'Image Converter',
+    description:
+      'Batch convert images between JPG, PNG, and WebP formats locally in your browser.',
+    path: '/image-converter',
     category: 'pdf-image',
     offline: true,
     badge: 'New',

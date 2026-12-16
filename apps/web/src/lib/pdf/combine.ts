@@ -1,4 +1,9 @@
-import { PDFDocument } from 'pdf-lib';
+import { degrees, PDFDocument } from 'pdf-lib';
+
+export interface CombineInputItem {
+  file: File;
+  rotation?: number;
+}
 
 export type PageSizeOption = 'a4' | 'letter' | 'fit';
 export type OrientationOption = 'portrait' | 'landscape' | 'auto';
@@ -47,7 +52,8 @@ async function loadImageElement(file: File): Promise<HTMLImageElement> {
 
 async function imageToJpegBytes(
   file: File,
-  quality: QualityOption
+  quality: QualityOption,
+  rotation = 0
 ): Promise<{ bytes: Uint8Array; width: number; height: number }> {
   const img = await loadImageElement(file);
   const { jpegQuality, maxDim } = QUALITY_SETTINGS[quality];
@@ -61,15 +67,25 @@ async function imageToJpegBytes(
     targetH = Math.round(targetH * ratio);
   }
 
+  const normalizedRot = ((rotation % 360) + 360) % 360;
+  const swapAxes = normalizedRot === 90 || normalizedRot === 270;
+  const canvasW = swapAxes ? targetH : targetW;
+  const canvasH = swapAxes ? targetW : targetH;
+
   const canvas = document.createElement('canvas');
-  canvas.width = targetW;
-  canvas.height = targetH;
+  canvas.width = canvasW;
+  canvas.height = canvasH;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D context unavailable');
 
   ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, targetW, targetH);
-  ctx.drawImage(img, 0, 0, targetW, targetH);
+  ctx.fillRect(0, 0, canvasW, canvasH);
+
+  ctx.save();
+  ctx.translate(canvasW / 2, canvasH / 2);
+  ctx.rotate((normalizedRot * Math.PI) / 180);
+  ctx.drawImage(img, -targetW / 2, -targetH / 2, targetW, targetH);
+  ctx.restore();
 
   const blob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
@@ -82,21 +98,21 @@ async function imageToJpegBytes(
   const arrayBuffer = await blob.arrayBuffer();
   return {
     bytes: new Uint8Array(arrayBuffer),
-    width: targetW,
-    height: targetH,
+    width: canvasW,
+    height: canvasH,
   };
 }
 
 export async function buildPdfFromFiles(
-  files: File[],
+  inputs: CombineInputItem[],
   options: CombineOptions,
   onProgress?: (percent: number) => void
 ): Promise<Blob> {
   const pdfDoc = await PDFDocument.create();
   const margin = MARGIN_POINTS[options.margins];
 
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
+  for (let i = 0; i < inputs.length; i++) {
+    const { file, rotation = 0 } = inputs[i];
     const isPdf =
       file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
 
@@ -104,11 +120,18 @@ export async function buildPdfFromFiles(
       const srcBytes = await file.arrayBuffer();
       const srcDoc = await PDFDocument.load(srcBytes);
       const copied = await pdfDoc.copyPages(srcDoc, srcDoc.getPageIndices());
-      copied.forEach((p) => pdfDoc.addPage(p));
+      copied.forEach((p) => {
+        if (rotation !== 0) {
+          const current = p.getRotation().angle;
+          p.setRotation(degrees((current + rotation) % 360));
+        }
+        pdfDoc.addPage(p);
+      });
     } else {
       const { bytes, width: imgW, height: imgH } = await imageToJpegBytes(
         file,
-        options.quality
+        options.quality,
+        rotation
       );
       const embedded = await pdfDoc.embedJpg(bytes);
 
@@ -141,7 +164,7 @@ export async function buildPdfFromFiles(
       page.drawImage(embedded, { x, y, width: drawW, height: drawH });
     }
 
-    onProgress?.(Math.round(((i + 1) / files.length) * 100));
+    onProgress?.(Math.round(((i + 1) / inputs.length) * 100));
   }
 
   const outBytes = await pdfDoc.save();

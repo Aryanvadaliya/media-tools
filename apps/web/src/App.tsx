@@ -10,6 +10,8 @@ import { CompressPdfPage } from './pages/CompressPdfPage';
 import { CompressImagePage } from './pages/CompressImagePage';
 import { OfficeConvertersPage } from './pages/OfficeConvertersPage';
 import { MediaDownloaderPage } from './pages/MediaDownloaderPage';
+import { OrganizePdfPage } from './pages/OrganizePdfPage';
+import { ImageConverterPage } from './pages/ImageConverterPage';
 
 export function App() {
   return (
@@ -27,6 +29,7 @@ export function App() {
           />
           <Route path="/merge-pdf" element={<MergePdfPage />} />
           <Route path="/split-pdf" element={<SplitPdfPage />} />
+          <Route path="/organize-pdf" element={<OrganizePdfPage />} />
           <Route
             path="/pdf-to-jpg"
             element={<PdfToImagesPage format="jpeg" />}
@@ -35,6 +38,7 @@ export function App() {
           <Route path="/unlock-pdf" element={<UnlockPdfPage />} />
           <Route path="/compress-pdf" element={<CompressPdfPage />} />
           <Route path="/compress-image" element={<CompressImagePage />} />
+          <Route path="/image-converter" element={<ImageConverterPage />} />
           <Route
             path="/excel-to-pdf"
             element={<OfficeConvertersPage mode="excel-to-pdf" />}

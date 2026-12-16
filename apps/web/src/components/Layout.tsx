@@ -1,6 +1,11 @@
 import { ReactNode, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { FileText, Moon, Sun, WifiOff, ShieldCheck } from 'lucide-react';
+import { Download, FileText, Moon, Sun, WifiOff, ShieldCheck } from 'lucide-react';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
 
 interface LayoutProps {
   children: ReactNode;
@@ -16,6 +21,8 @@ export function Layout({ children }: LayoutProps) {
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [installPrompt, setInstallPrompt] =
+    useState<BeforeInstallPromptEvent | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -31,13 +38,32 @@ export function Layout({ children }: LayoutProps) {
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => setInstallPrompt(null);
+
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
     };
   }, []);
+
+  const handleInstall = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const { outcome } = await installPrompt.userChoice;
+    if (outcome === 'accepted') {
+      setInstallPrompt(null);
+    }
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#faf8ff] dark:bg-[#0f1117] text-[#191b23] dark:text-slate-100 transition-colors">
@@ -54,6 +80,17 @@ export function Layout({ children }: LayoutProps) {
           </Link>
 
           <div className="flex items-center gap-2 sm:gap-3">
+            {installPrompt && (
+              <button
+                type="button"
+                onClick={handleInstall}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                <span>Install App</span>
+              </button>
+            )}
+
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium border ${
                 isOnline

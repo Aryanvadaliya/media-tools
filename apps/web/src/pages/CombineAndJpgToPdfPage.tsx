@@ -34,8 +34,19 @@ export function CombineAndJpgToPdfPage({ mode }: Props) {
       id: crypto.randomUUID(),
       file,
       meta: file.type.startsWith('image/') ? 'Image' : 'PDF',
+      rotation: 0,
     }));
     setItems((prev) => [...prev, ...next]);
+  };
+
+  const handleRotate = (id: string) => {
+    setItems((prev) =>
+      prev.map((item) =>
+        item.id === id
+          ? { ...item, rotation: ((item.rotation ?? 0) + 90) % 360 }
+          : item
+      )
+    );
   };
 
   const handleMove = (index: number, direction: -1 | 1) => {
@@ -55,7 +66,7 @@ export function CombineAndJpgToPdfPage({ mode }: Props) {
     setError(null);
     try {
       const blob = await buildPdfFromFiles(
-        items.map((i) => i.file),
+        items.map((i) => ({ file: i.file, rotation: i.rotation ?? 0 })),
         { pageSize, orientation, margins, quality },
         setProgress
       );
@@ -95,6 +106,7 @@ export function CombineAndJpgToPdfPage({ mode }: Props) {
           <FileList
             items={items}
             onMove={handleMove}
+            onRotate={handleRotate}
             onRemove={(id) => setItems((prev) => prev.filter((i) => i.id !== id))}
             onClear={() => setItems([])}
           />

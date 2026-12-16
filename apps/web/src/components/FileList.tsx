@@ -1,16 +1,18 @@
-import { ArrowDown, ArrowUp, FileText, Image as ImageIcon, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, FileText, Image as ImageIcon, RotateCw, Trash2 } from 'lucide-react';
 import { formatBytes } from '../lib/download';
 
 export interface QueuedFile {
   id: string;
   file: File;
   meta?: string;
+  rotation?: number;
 }
 
 interface FileListProps {
   items: QueuedFile[];
   reorderable?: boolean;
   onMove?: (index: number, direction: -1 | 1) => void;
+  onRotate?: (id: string) => void;
   onRemove: (id: string) => void;
   onClear?: () => void;
 }
@@ -19,6 +21,7 @@ export function FileList({
   items,
   reorderable = true,
   onMove,
+  onRotate,
   onRemove,
   onClear,
 }: FileListProps) {
@@ -62,11 +65,24 @@ export function FileList({
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {formatBytes(item.file.size)}
                     {item.meta ? ` • ${item.meta}` : ''}
+                    {item.rotation ? ` • ${item.rotation}°` : ''}
                   </p>
                 </div>
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
+                {onRotate && (
+                  <button
+                    type="button"
+                    onClick={() => onRotate(item.id)}
+                    aria-label="Rotate 90 degrees"
+                    title="Rotate 90°"
+                    className="w-9 h-9 rounded-lg flex items-center justify-center text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 cursor-pointer"
+                  >
+                    <RotateCw className="w-4 h-4" />
+                  </button>
+                )}
+
                 {reorderable && onMove && items.length > 1 && (
                   <>
                     <button
