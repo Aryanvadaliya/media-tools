@@ -1,0 +1,17 @@
+{
+  "name": "privacy-pdf-studio",
+  "private": true,
+  "version": "1.0.0",
+  "packageManager": "pnpm@10.15.1",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev:web": "pnpm --filter @tools/web dev",
+    "dev:server": "pnpm --filter @tools/server dev",
+    "build:web": "pnpm --filter @tools/web build",
+    "build:server": "pnpm --filter @tools/server build",
+    "build": "pnpm -r build"
+  }
+}

@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: privacy-pdf-studio-media-api
+    runtime: docker
+    dockerfilePath: ./apps/server/Dockerfile
+    dockerContext: ./apps/server
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 3001
+      - key: ALLOWED_ORIGINS
+        sync: false

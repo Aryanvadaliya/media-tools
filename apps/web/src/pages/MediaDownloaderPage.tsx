@@ -1,0 +1,234 @@
+import { useState } from 'react';
+import { Download, Loader2, Music, Video, WifiOff } from 'lucide-react';
+import { ToolLayout } from '../components/ToolLayout';
+
+interface MediaFormat {
+  id: string;
+  label: string;
+  type: 'mp4' | 'mp3';
+  ext: string;
+}
+
+interface MediaInfoResponse {
+  title: string;
+  thumbnail?: string;
+  duration?: string;
+  extractor?: string;
+  formats: MediaFormat[];
+}
+
+const API_BASE =
+  (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ||
+  'http://localhost:3001';
+
+export function MediaDownloaderPage() {
+  const [url, setUrl] = useState('');
+  const [loadingInfo, setLoadingInfo] = useState(false);
+  const [info, setInfo] = useState<MediaInfoResponse | null>(null);
+  const [selectedType, setSelectedType] = useState<'mp4' | 'mp3'>('mp4');
+  const [selectedQuality, setSelectedQuality] = useState('720');
+  const [error, setError] = useState<string | null>(null);
+
+  const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+
+  const handleFetchInfo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!url.trim()) return;
+    setLoadingInfo(true);
+    setError(null);
+    setInfo(null);
+
+    try {
+      const res = await fetch(`${API_BASE}/api/media/info`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: url.trim() }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to fetch media info.');
+      }
+      setInfo(data);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not reach the media server. It may be waking up on Render (try again in 30s).'
+      );
+    } finally {
+      setLoadingInfo(false);
+    }
+  };
+
+  const handleDownload = () => {
+    if (!url.trim()) return;
+    const params = new URLSearchParams({
+      url: url.trim(),
+      format: selectedType,
+      quality: selectedQuality,
+    });
+    window.open(`${API_BASE}/api/media/download?${params.toString()}`, '_blank');
+  };
+
+  return (
+    <ToolLayout
+      title="Video & MP3 Downloader"
+      description="Download MP4 videos or MP3 audio from YouTube, Facebook, and Instagram Reels."
+      offline={false}
+      left={
+        <div className="space-y-4">
+          {isOffline && (
+            <div className="rounded-2xl border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/40 p-4 flex items-center gap-3 text-sm text-amber-800 dark:text-amber-200">
+              <WifiOff className="w-5 h-5 shrink-0" />
+              <span>
+                You are currently offline. Connect to the internet to fetch and
+                download online videos.
+              </span>
+            </div>
+          )}
+
+          <form
+            onSubmit={handleFetchInfo}
+            className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 sm:p-6 space-y-4"
+          >
+            <label className="block space-y-1.5">
+              <span className="text-sm font-medium">
+                Paste YouTube, Facebook, or Instagram Reel URL
+              </span>
+              <input
+                type="url"
+                required
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="https://www.youtube.com/watch?v=..."
+                className="w-full h-12 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={!url.trim() || loadingInfo || isOffline}
+              className="w-full sm:w-auto px-6 h-11 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+            >
+              {loadingInfo ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Fetching Info...
+                </>
+              ) : (
+                'Fetch Video Info'
+              )}
+            </button>
+          </form>
+
+          {error && (
+            <div className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-4 text-sm text-red-700 dark:text-red-300">
+              {error}
+            </div>
+          )}
+
+          {info && (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-4 sm:p-5 flex flex-col sm:flex-row gap-4">
+              {info.thumbnail && (
+                <img
+                  src={info.thumbnail}
+                  alt={info.title}
+                  className="w-full sm:w-44 h-28 object-cover rounded-xl shrink-0 bg-slate-100"
+                />
+              )}
+              <div className="space-y-1 min-w-0">
+                <span className="inline-block text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                  {info.extractor || 'Media'}
+                </span>
+                <h3 className="font-semibold text-base line-clamp-2">{info.title}</h3>
+                {info.duration && (
+                  <p className="text-xs text-slate-500">Duration: {info.duration}</p>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      }
+      right={
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 sm:p-6 space-y-5">
+          <h2 className="text-lg font-semibold">Download Format</h2>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedType('mp4');
+                setSelectedQuality('720');
+              }}
+              className={`h-11 rounded-xl border text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer ${
+                selectedType === 'mp4'
+                  ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Video className="w-4 h-4" />
+              MP4 Video
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedType('mp3');
+                setSelectedQuality('192');
+              }}
+              className={`h-11 rounded-xl border text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer ${
+                selectedType === 'mp3'
+                  ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Music className="w-4 h-4" />
+              MP3 Audio
+            </button>
+          </div>
+
+          <label className="block space-y-1.5">
+            <span className="text-sm font-medium">
+              {selectedType === 'mp4' ? 'Video Resolution' : 'Audio Bitrate'}
+            </span>
+            <select
+              value={selectedQuality}
+              onChange={(e) => setSelectedQuality(e.target.value)}
+              className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+            >
+              {selectedType === 'mp4' ? (
+                <>
+                  <option value="1080">1080p Full HD</option>
+                  <option value="720">720p HD (Recommended)</option>
+                  <option value="480">480p SD</option>
+                  <option value="360">360p Compact</option>
+                </>
+              ) : (
+                <>
+                  <option value="320">320 kbps (Best)</option>
+                  <option value="192">192 kbps (Standard)</option>
+                  <option value="128">128 kbps (Compact)</option>
+                </>
+              )}
+            </select>
+          </label>
+
+          <button
+            type="button"
+            disabled={!url.trim() || isOffline}
+            onClick={handleDownload}
+            className="w-full h-12 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Download className="w-4 h-4" />
+            Download {selectedType.toUpperCase()}
+          </button>
+
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Powered by your Render backend ({API_BASE}). Free Render instances may take
+            ~30 seconds to wake up on the first request.
+          </p>
+        </div>
+      }
+    />
+  );
+}
