@@ -1,6 +1,7 @@
 import { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, Globe, ShieldCheck } from 'lucide-react';
+import { Seo } from './Seo';
 
 interface ToolLayoutProps {
   title: string;
@@ -19,6 +20,12 @@ export function ToolLayout({
 }: ToolLayoutProps) {
   return (
     <div className="space-y-6">
+      <Seo
+        title={`${title} — Privacy PDF Studio`}
+        description={`${description} ${
+          offline ? 'Processed 100% locally in your browser with zero uploads.' : ''
+        }`.trim()}
+      />
       <div className="flex flex-col gap-3">
         <Link
           to="/"

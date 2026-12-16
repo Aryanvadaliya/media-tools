@@ -15,6 +15,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import { TOOLS, ToolCategory } from '../data/tools';
+import { Seo } from '../components/Seo';
 
 const ICON_MAP: Record<string, typeof FileText> = {
   'combine-pdf': Combine,
@@ -48,6 +49,10 @@ export function HomePage() {
 
   return (
     <div className="space-y-10 sm:space-y-12">
+      <Seo
+        title="Privacy PDF Studio — Offline PDF, Image & Office Tools (No Uploads)"
+        description="Free offline-first PDF, Image, and Office tools that run 100% in your browser with zero file uploads."
+      />
       <section className="text-center max-w-3xl mx-auto space-y-4 pt-2 sm:pt-4">
         <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-tight">
           PDF, Image &amp; Office Tools That Keep Your Files{' '}
