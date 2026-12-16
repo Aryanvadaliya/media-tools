@@ -76,9 +76,10 @@ app.post('/api/media/info', async (req: Request, res: Response) => {
       extractor: data.extractor_key || data.extractor || 'Video',
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : 'Failed to extract media info.';
-    res.status(500).json({ error: message });
+    console.error('yt-dlp info error:', err);
+    res.status(500).json({
+      error: 'Could not fetch media details. Make sure the link is public and try again.',
+    });
   }
 });
 
@@ -132,19 +133,21 @@ app.get('/api/media/download', async (req: Request, res: Response) => {
   });
 
   proc.on('error', async (err) => {
+    console.error('yt-dlp spawn error:', err);
     await cleanup();
     if (!res.headersSent) {
-      res.status(500).json({ error: `yt-dlp failed to start: ${err.message}` });
+      res.status(500).json({ error: 'Unable to process this media link right now.' });
     }
   });
 
   proc.on('close', async (code) => {
     if (code !== 0) {
+      console.error('yt-dlp download failed:', stderr.trim());
       await cleanup();
       if (!res.headersSent) {
         res
           .status(500)
-          .json({ error: stderr.trim() || 'Media download failed on server.' });
+          .json({ error: 'Could not download this media. Make sure the link is public and try again.' });
       }
       return;
     }

@@ -5,6 +5,7 @@ import mammoth from 'mammoth';
 import html2canvas from 'html2canvas';
 import { Document, HeadingLevel, Packer, PageBreak, Paragraph, TextRun } from 'docx';
 import { pdfjsLib } from '../pdf/pdfjs';
+import { ocrPdfPage } from './ocr';
 
 export interface ExcelToPdfOptions {
   pageSize: 'a4' | 'letter';
@@ -162,7 +163,8 @@ function groupIntoLines(items: PositionedText[], yTolerance = 4): PositionedText
 
 export async function pdfToExcel(
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  enableOcr = true
 ): Promise<Blob> {
   const data = new Uint8Array(await file.arrayBuffer());
   const pdf = await pdfjsLib.getDocument({ data }).promise;
@@ -184,20 +186,30 @@ export async function pdfToExcel(
       }
     }
 
-    const lines = groupIntoLines(items);
-    const sheetRows = lines.map((line) => {
-      const cells: string[] = [];
-      let prevX = -1;
-      for (const item of line) {
-        if (prevX >= 0 && item.x - prevX < 12 && cells.length > 0) {
-          cells[cells.length - 1] += ` ${item.str.trim()}`;
-        } else {
-          cells.push(item.str.trim());
+    let sheetRows: string[][];
+    if (items.length > 0) {
+      const lines = groupIntoLines(items);
+      sheetRows = lines.map((line) => {
+        const cells: string[] = [];
+        let prevX = -1;
+        for (const item of line) {
+          if (prevX >= 0 && item.x - prevX < 12 && cells.length > 0) {
+            cells[cells.length - 1] += ` ${item.str.trim()}`;
+          } else {
+            cells.push(item.str.trim());
+          }
+          prevX = item.x + item.str.length * 4;
         }
-        prevX = item.x + item.str.length * 4;
-      }
-      return cells;
-    });
+        return cells;
+      });
+    } else if (enableOcr) {
+      const ocrLines = await ocrPdfPage(page);
+      sheetRows = ocrLines.map((line) =>
+        line.split(/\s{2,}|\t/).map((cell) => cell.trim()).filter(Boolean)
+      );
+    } else {
+      sheetRows = [];
+    }
 
     const worksheet = XLSX.utils.aoa_to_sheet(
       sheetRows.length > 0 ? sheetRows : [['(No extractable text on this page)']]
@@ -214,7 +226,8 @@ export async function pdfToExcel(
 
 export async function pdfToWord(
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  enableOcr = true
 ): Promise<Blob> {
   const data = new Uint8Array(await file.arrayBuffer());
   const pdf = await pdfjsLib.getDocument({ data }).promise;
@@ -236,21 +249,32 @@ export async function pdfToWord(
       }
     }
 
-    const lines = groupIntoLines(items);
-    for (const line of lines) {
-      const text = line.map((t) => t.str.trim()).join(' ').trim();
-      if (!text) continue;
-      const avgHeight =
-        line.reduce((sum, t) => sum + t.height, 0) / line.length;
+    if (items.length > 0) {
+      const lines = groupIntoLines(items);
+      for (const line of lines) {
+        const text = line.map((t) => t.str.trim()).join(' ').trim();
+        if (!text) continue;
+        const avgHeight =
+          line.reduce((sum, t) => sum + t.height, 0) / line.length;
 
-      if (avgHeight >= 16) {
-        paragraphs.push(
-          new Paragraph({
-            heading: HeadingLevel.HEADING_2,
-            children: [new TextRun({ text, bold: true })],
-          })
-        );
-      } else {
+        if (avgHeight >= 16) {
+          paragraphs.push(
+            new Paragraph({
+              heading: HeadingLevel.HEADING_2,
+              children: [new TextRun({ text, bold: true })],
+            })
+          );
+        } else {
+          paragraphs.push(
+            new Paragraph({
+              children: [new TextRun(text)],
+            })
+          );
+        }
+      }
+    } else if (enableOcr) {
+      const ocrLines = await ocrPdfPage(page);
+      for (const text of ocrLines) {
         paragraphs.push(
           new Paragraph({
             children: [new TextRun(text)],

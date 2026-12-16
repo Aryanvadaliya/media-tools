@@ -54,7 +54,7 @@ export function MediaDownloaderPage() {
       setError(
         err instanceof Error
           ? err.message
-          : 'Could not reach the media server. It may be waking up on Render (try again in 30s).'
+          : 'Could not reach the media server. Please try again in a few seconds.'
       );
     } finally {
       setLoadingInfo(false);
@@ -224,8 +224,7 @@ export function MediaDownloaderPage() {
           </button>
 
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Powered by your Render backend ({API_BASE}). Free Render instances may take
-            ~30 seconds to wake up on the first request.
+            Supports public links from YouTube, Facebook, and Instagram Reels.
           </p>
         </div>
       }

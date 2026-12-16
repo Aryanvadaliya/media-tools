@@ -73,6 +73,7 @@ export function OfficeConvertersPage({ mode }: { mode: OfficeToolMode }) {
     'landscape'
   );
   const [allSheets, setAllSheets] = useState(true);
+  const [enableOcr, setEnableOcr] = useState(true);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -92,9 +93,9 @@ export function OfficeConvertersPage({ mode }: { mode: OfficeToolMode }) {
       } else if (mode === 'word-to-pdf') {
         blob = await wordToPdf(file, pageSize);
       } else if (mode === 'pdf-to-excel') {
-        blob = await pdfToExcel(file, setProgress);
+        blob = await pdfToExcel(file, setProgress, enableOcr);
       } else {
-        blob = await pdfToWord(file, setProgress);
+        blob = await pdfToWord(file, setProgress, enableOcr);
       }
 
       downloadBlob(blob, `${stripExtension(file.name)}.${cfg.outputExt}`);
@@ -178,10 +179,21 @@ export function OfficeConvertersPage({ mode }: { mode: OfficeToolMode }) {
           )}
 
           {(mode === 'pdf-to-excel' || mode === 'pdf-to-word') && (
-            <p className="text-sm text-slate-600 dark:text-slate-400">
-              Extracts digital text directly from your PDF offline. Best suited for
-              text-based PDFs (scanned image PDFs are not OCR-parsed).
-            </p>
+            <div className="space-y-3">
+              <label className="flex items-center gap-2.5 text-sm font-medium cursor-pointer py-1">
+                <input
+                  type="checkbox"
+                  checked={enableOcr}
+                  onChange={(e) => setEnableOcr(e.target.checked)}
+                  className="w-4 h-4 accent-blue-600 rounded"
+                />
+                Enable OCR for scanned PDFs
+              </label>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Automatically recognizes text from scanned pages right in your
+                browser when no digital text is found.
+              </p>
+            </div>
           )}
 
           {error && (
