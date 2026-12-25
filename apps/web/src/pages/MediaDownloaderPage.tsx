@@ -33,7 +33,7 @@ export function MediaDownloaderPage() {
   const [url, setUrl] = useState('');
   const [loadingInfo, setLoadingInfo] = useState(false);
   const [info, setInfo] = useState<MediaInfoResponse | null>(null);
-  const [selectedType, setSelectedType] = useState<'mp4' | 'mp3'>('mp4');
+  const [selectedType, setSelectedType] = useState<'mp4' | 'm4a' | 'mp3'>('mp4');
   const [selectedQuality, setSelectedQuality] = useState('720');
   const [error, setError] = useState<string | null>(null);
   const [downloadJob, setDownloadJob] = useState<DownloadJobState | null>(null);
@@ -130,6 +130,11 @@ export function MediaDownloaderPage() {
         progress: data.progress ?? 0,
         stage: data.stage || 'Starting download...',
       });
+
+      if (data.status === 'ready') {
+        triggerFileDownload(jobId);
+        return;
+      }
 
       pollTimerRef.current = window.setInterval(async () => {
         try {
@@ -255,21 +260,36 @@ export function MediaDownloaderPage() {
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 sm:p-6 space-y-5">
           <h2 className="text-lg font-semibold">Download Format</h2>
 
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
               onClick={() => {
                 setSelectedType('mp4');
                 setSelectedQuality('720');
               }}
-              className={`h-11 rounded-xl border text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer ${
+              className={`h-11 rounded-xl border text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer ${
                 selectedType === 'mp4'
                   ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
                   : 'border-slate-200 dark:border-slate-700'
               }`}
             >
-              <Video className="w-4 h-4" />
-              MP4 Video
+              <Video className="w-4 h-4 shrink-0" />
+              MP4
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedType('m4a');
+                setSelectedQuality('best');
+              }}
+              className={`h-11 rounded-xl border text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                selectedType === 'm4a'
+                  ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Music className="w-4 h-4 shrink-0" />
+              M4A (Fast)
             </button>
             <button
               type="button"
@@ -277,42 +297,48 @@ export function MediaDownloaderPage() {
                 setSelectedType('mp3');
                 setSelectedQuality('192');
               }}
-              className={`h-11 rounded-xl border text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer ${
+              className={`h-11 rounded-xl border text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer ${
                 selectedType === 'mp3'
                   ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
                   : 'border-slate-200 dark:border-slate-700'
               }`}
             >
-              <Music className="w-4 h-4" />
-              MP3 Audio
+              <Music className="w-4 h-4 shrink-0" />
+              MP3
             </button>
           </div>
 
-          <label className="block space-y-1.5">
-            <span className="text-sm font-medium">
-              {selectedType === 'mp4' ? 'Video Resolution' : 'Audio Bitrate'}
-            </span>
-            <select
-              value={selectedQuality}
-              onChange={(e) => setSelectedQuality(e.target.value)}
-              className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
-            >
-              {selectedType === 'mp4' ? (
-                <>
-                  <option value="1080">1080p Full HD</option>
-                  <option value="720">720p HD (Recommended)</option>
-                  <option value="480">480p SD</option>
-                  <option value="360">360p Compact</option>
-                </>
-              ) : (
-                <>
-                  <option value="320">320 kbps (Best)</option>
-                  <option value="192">192 kbps (Standard)</option>
-                  <option value="128">128 kbps (Compact)</option>
-                </>
-              )}
-            </select>
-          </label>
+          {selectedType !== 'm4a' ? (
+            <label className="block space-y-1.5">
+              <span className="text-sm font-medium">
+                {selectedType === 'mp4' ? 'Video Resolution' : 'Audio Bitrate'}
+              </span>
+              <select
+                value={selectedQuality}
+                onChange={(e) => setSelectedQuality(e.target.value)}
+                className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+              >
+                {selectedType === 'mp4' ? (
+                  <>
+                    <option value="1080">1080p Full HD</option>
+                    <option value="720">720p HD (Recommended)</option>
+                    <option value="480">480p SD</option>
+                    <option value="360">360p Compact</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="320">320 kbps (Best)</option>
+                    <option value="192">192 kbps (Standard)</option>
+                    <option value="128">128 kbps (Compact)</option>
+                  </>
+                )}
+              </select>
+            </label>
+          ) : (
+            <p className="text-xs text-slate-600 dark:text-slate-300 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 px-3 py-2.5">
+              Downloads original AAC audio (.m4a) with no re-encoding — much faster than MP3.
+            </p>
+          )}
 
           <button
             type="button"

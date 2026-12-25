@@ -7,6 +7,8 @@ import { createReadStream } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 
 const execFileAsync = promisify(execFile);
 
@@ -31,22 +33,48 @@ app.use(
 app.use(express.json());
 
 type JobStatus = 'queued' | 'downloading' | 'processing' | 'ready' | 'error';
+type MediaFormatType = 'mp4' | 'mp3' | 'm4a';
+
+interface YtDlpFormat {
+  url?: string;
+  ext?: string;
+  height?: number;
+  vcodec?: string;
+  acodec?: string;
+  protocol?: string;
+  abr?: number;
+  tbr?: number;
+  http_headers?: Record<string, string>;
+}
+
+interface CachedMediaInfo {
+  title: string;
+  thumbnail?: string;
+  duration?: string;
+  extractor: string;
+  formats: YtDlpFormat[];
+  expiresAt: number;
+}
 
 interface DownloadJob {
   id: string;
   status: JobStatus;
   progress: number;
   stage: string;
-  format: 'mp4' | 'mp3';
+  format: MediaFormatType;
   jobDir: string;
   filePath?: string;
   fileName?: string;
+  directUrl?: string;
+  directHeaders?: Record<string, string>;
   error?: string;
   cleanupTimer?: NodeJS.Timeout;
 }
 
 const jobs = new Map<string, DownloadJob>();
+const infoCache = new Map<string, CachedMediaInfo>();
 const JOB_TTL_MS = 15 * 60 * 1000;
+const INFO_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function isValidMediaUrl(raw: string): boolean {
   try {
@@ -70,12 +98,17 @@ function formatDuration(seconds?: number): string | undefined {
 
 function buildYtDlpArgs(
   url: string,
-  format: 'mp4' | 'mp3',
+  format: MediaFormatType,
   quality: string,
   outputTemplate: string,
   withProgress = false
 ): string[] {
-  const args: string[] = ['--no-playlist', '--no-warnings'];
+  const args: string[] = [
+    '--no-playlist',
+    '--no-warnings',
+    '--concurrent-fragments',
+    '4',
+  ];
   if (withProgress) {
     args.push('--newline');
   }
@@ -84,11 +117,13 @@ function buildYtDlpArgs(
   if (format === 'mp3') {
     const bitrate = ['128', '192', '320'].includes(quality) ? quality : '192';
     args.push('-x', '--audio-format', 'mp3', '--audio-quality', `${bitrate}K`, url);
+  } else if (format === 'm4a') {
+    args.push('-f', 'bestaudio[ext=m4a]/bestaudio', url);
   } else {
     const maxHeight = ['360', '480', '720', '1080'].includes(quality) ? quality : '720';
     args.push(
       '-f',
-      `bestvideo[height<=${maxHeight}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxHeight}][ext=mp4]/best`,
+      `best[height<=${maxHeight}][ext=mp4][acodec!=none][vcodec!=none]/bestvideo[height<=${maxHeight}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxHeight}][ext=mp4]/best`,
       '--merge-output-format',
       'mp4',
       url
@@ -96,6 +131,76 @@ function buildYtDlpArgs(
   }
 
   return args;
+}
+
+function getContentType(format: MediaFormatType): string {
+  if (format === 'mp3') return 'audio/mpeg';
+  if (format === 'm4a') return 'audio/mp4';
+  return 'video/mp4';
+}
+
+function sanitizeFileName(title: string, ext: string): string {
+  const clean = title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').trim().slice(0, 80);
+  return `${clean || 'media'}.${ext}`;
+}
+
+function findDirectStream(
+  cached: CachedMediaInfo | undefined,
+  format: MediaFormatType,
+  quality: string
+): { url: string; headers?: Record<string, string>; fileName: string } | null {
+  if (!cached || cached.expiresAt < Date.now() || format === 'mp3') {
+    return null;
+  }
+
+  const isProgressive = (f: YtDlpFormat) =>
+    Boolean(f.url) && (f.protocol === 'https' || f.protocol === 'http');
+
+  if (format === 'm4a') {
+    const audioCandidates = cached.formats
+      .filter(
+        (f) =>
+          isProgressive(f) &&
+          f.ext === 'm4a' &&
+          f.vcodec === 'none' &&
+          f.acodec &&
+          f.acodec !== 'none'
+      )
+      .sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0));
+
+    const match = audioCandidates[0];
+    if (!match?.url) return null;
+    return {
+      url: match.url,
+      headers: match.http_headers,
+      fileName: sanitizeFileName(cached.title, 'm4a'),
+    };
+  }
+
+  const maxHeight = Number(['360', '480', '720', '1080'].includes(quality) ? quality : '720');
+  const videoCandidates = cached.formats
+    .filter(
+      (f) =>
+        isProgressive(f) &&
+        f.ext === 'mp4' &&
+        f.vcodec &&
+        f.vcodec !== 'none' &&
+        f.acodec &&
+        f.acodec !== 'none' &&
+        (f.height ?? 0) <= maxHeight
+    )
+    .sort(
+      (a, b) =>
+        (b.height || 0) - (a.height || 0) || (b.tbr || 0) - (a.tbr || 0)
+    );
+
+  const match = videoCandidates[0];
+  if (!match?.url) return null;
+  return {
+    url: match.url,
+    headers: match.http_headers,
+    fileName: sanitizeFileName(cached.title, 'mp4'),
+  };
 }
 
 async function cleanupJob(job: DownloadJob) {
@@ -127,6 +232,17 @@ app.post('/api/media/info', async (req: Request, res: Response) => {
     return;
   }
 
+  const cached = infoCache.get(url);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.json({
+      title: cached.title,
+      thumbnail: cached.thumbnail,
+      duration: cached.duration,
+      extractor: cached.extractor,
+    });
+    return;
+  }
+
   try {
     const { stdout } = await execFileAsync(
       'yt-dlp',
@@ -135,11 +251,21 @@ app.post('/api/media/info', async (req: Request, res: Response) => {
     );
 
     const data = JSON.parse(stdout);
-    res.json({
+    const entry: CachedMediaInfo = {
       title: data.title || 'Untitled Media',
       thumbnail: data.thumbnail,
       duration: formatDuration(data.duration),
       extractor: data.extractor_key || data.extractor || 'Video',
+      formats: Array.isArray(data.formats) ? data.formats : [],
+      expiresAt: Date.now() + INFO_CACHE_TTL_MS,
+    };
+    infoCache.set(url, entry);
+
+    res.json({
+      title: entry.title,
+      thumbnail: entry.thumbnail,
+      duration: entry.duration,
+      extractor: entry.extractor,
     });
   } catch (err) {
     console.error('yt-dlp info error:', err);
@@ -151,7 +277,12 @@ app.post('/api/media/info', async (req: Request, res: Response) => {
 
 app.get('/api/media/download', async (req: Request, res: Response) => {
   const url = String(req.query.url || '').trim();
-  const format = req.query.format === 'mp3' ? 'mp3' : 'mp4';
+  const format: MediaFormatType =
+    req.query.format === 'mp3'
+      ? 'mp3'
+      : req.query.format === 'm4a'
+        ? 'm4a'
+        : 'mp4';
   const quality = String(req.query.quality || (format === 'mp3' ? '192' : '720'));
 
   if (!isValidMediaUrl(url)) {
@@ -209,10 +340,7 @@ app.get('/api/media/download', async (req: Request, res: Response) => {
       const filePath = path.join(jobDir, fileName);
       const stat = await fs.stat(filePath);
 
-      res.setHeader(
-        'Content-Type',
-        format === 'mp3' ? 'audio/mpeg' : 'video/mp4'
-      );
+      res.setHeader('Content-Type', getContentType(format));
       res.setHeader('Content-Length', String(stat.size));
       res.setHeader(
         'Content-Disposition',
@@ -237,7 +365,12 @@ app.get('/api/media/download', async (req: Request, res: Response) => {
 
 app.post('/api/media/jobs', async (req: Request, res: Response) => {
   const url = String(req.body?.url || '').trim();
-  const format = req.body?.format === 'mp3' ? 'mp3' : 'mp4';
+  const format: MediaFormatType =
+    req.body?.format === 'mp3'
+      ? 'mp3'
+      : req.body?.format === 'm4a'
+        ? 'm4a'
+        : 'mp4';
   const quality = String(req.body?.quality || (format === 'mp3' ? '192' : '720'));
 
   if (!isValidMediaUrl(url)) {
@@ -247,6 +380,32 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
 
   const id = crypto.randomUUID();
   const jobDir = path.join(os.tmpdir(), `media-${id}`);
+
+  const direct = findDirectStream(infoCache.get(url), format, quality);
+  if (direct) {
+    const job: DownloadJob = {
+      id,
+      status: 'ready',
+      progress: 100,
+      stage: 'Ready! Starting download...',
+      format,
+      jobDir,
+      fileName: direct.fileName,
+      directUrl: direct.url,
+      directHeaders: direct.headers,
+    };
+    jobs.set(id, job);
+    scheduleJobCleanup(job);
+
+    res.status(202).json({
+      jobId: job.id,
+      status: job.status,
+      progress: job.progress,
+      stage: job.stage,
+    });
+    return;
+  }
+
   await fs.mkdir(jobDir, { recursive: true });
 
   const job: DownloadJob = {
@@ -365,24 +524,50 @@ app.get('/api/media/jobs/:jobId/file', async (req: Request, res: Response) => {
     res.status(404).json({ error: 'Download job not found or expired.' });
     return;
   }
-  if (job.status !== 'ready' || !job.filePath || !job.fileName) {
+  if (job.status !== 'ready' || !job.fileName || (!job.filePath && !job.directUrl)) {
     res.status(409).json({ error: 'File is not ready yet.' });
     return;
   }
 
   try {
-    const stat = await fs.stat(job.filePath);
-    res.setHeader(
-      'Content-Type',
-      job.format === 'mp3' ? 'audio/mpeg' : 'video/mp4'
-    );
-    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Type', getContentType(job.format));
     res.setHeader(
       'Content-Disposition',
       `attachment; filename*=UTF-8''${encodeURIComponent(job.fileName)}`
     );
 
-    const stream = createReadStream(job.filePath);
+    if (job.directUrl) {
+      const upstream = await fetch(job.directUrl, {
+        headers: job.directHeaders,
+      });
+      if (!upstream.ok || !upstream.body) {
+        await cleanupJob(job);
+        res.status(502).json({ error: 'Upstream media stream unavailable.' });
+        return;
+      }
+
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) {
+        res.setHeader('Content-Length', contentLength);
+      }
+
+      const stream = Readable.fromWeb(
+        upstream.body as unknown as NodeReadableStream
+      );
+      const finalize = () => {
+        void cleanupJob(job);
+      };
+      stream.on('close', finalize);
+      stream.on('error', finalize);
+      res.on('close', finalize);
+      stream.pipe(res);
+      return;
+    }
+
+    const stat = await fs.stat(job.filePath!);
+    res.setHeader('Content-Length', String(stat.size));
+
+    const stream = createReadStream(job.filePath!);
     const finalize = () => {
       void cleanupJob(job);
     };
