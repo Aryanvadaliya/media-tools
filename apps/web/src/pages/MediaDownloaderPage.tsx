@@ -1,6 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, Loader2, Music, Video, WifiOff } from 'lucide-react';
 import { ToolLayout } from '../components/ToolLayout';
+
+interface DownloadJobState {
+  jobId: string;
+  status: 'queued' | 'downloading' | 'processing' | 'ready' | 'error';
+  progress: number;
+  stage: string;
+  error?: string;
+}
 
 interface MediaFormat {
   id: string;
@@ -28,8 +36,35 @@ export function MediaDownloaderPage() {
   const [selectedType, setSelectedType] = useState<'mp4' | 'mp3'>('mp4');
   const [selectedQuality, setSelectedQuality] = useState('720');
   const [error, setError] = useState<string | null>(null);
+  const [downloadJob, setDownloadJob] = useState<DownloadJobState | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
 
   const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+  const isDownloading =
+    downloadJob !== null &&
+    (downloadJob.status === 'queued' ||
+      downloadJob.status === 'downloading' ||
+      downloadJob.status === 'processing');
+
+  const stopPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => stopPolling();
+  }, []);
+
+  const triggerFileDownload = (jobId: string) => {
+    const link = document.createElement('a');
+    link.href = `${API_BASE}/api/media/jobs/${encodeURIComponent(jobId)}/file`;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
 
   const handleFetchInfo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -61,14 +96,80 @@ export function MediaDownloaderPage() {
     }
   };
 
-  const handleDownload = () => {
-    if (!url.trim()) return;
-    const params = new URLSearchParams({
-      url: url.trim(),
-      format: selectedType,
-      quality: selectedQuality,
+  const handleDownload = async () => {
+    if (!url.trim() || isDownloading) return;
+    stopPolling();
+    setError(null);
+    setDownloadJob({
+      jobId: '',
+      status: 'queued',
+      progress: 0,
+      stage: 'Starting download...',
     });
-    window.open(`${API_BASE}/api/media/download?${params.toString()}`, '_blank');
+
+    try {
+      const res = await fetch(`${API_BASE}/api/media/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: url.trim(),
+          format: selectedType,
+          quality: selectedQuality,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not start download.');
+      }
+
+      const jobId = String(data.jobId);
+      setDownloadJob({
+        jobId,
+        status: data.status,
+        progress: data.progress ?? 0,
+        stage: data.stage || 'Starting download...',
+      });
+
+      pollTimerRef.current = window.setInterval(async () => {
+        try {
+          const statusRes = await fetch(
+            `${API_BASE}/api/media/jobs/${encodeURIComponent(jobId)}`
+          );
+          const statusData = await statusRes.json();
+          if (!statusRes.ok) {
+            throw new Error(statusData.error || 'Download status check failed.');
+          }
+
+          setDownloadJob(statusData);
+
+          if (statusData.status === 'ready') {
+            stopPolling();
+            triggerFileDownload(jobId);
+          } else if (statusData.status === 'error') {
+            stopPolling();
+            setError(statusData.error || 'Could not download this media.');
+            setDownloadJob(null);
+          }
+        } catch (pollErr) {
+          stopPolling();
+          setError(
+            pollErr instanceof Error
+              ? pollErr.message
+              : 'Lost connection while preparing your download.'
+          );
+          setDownloadJob(null);
+        }
+      }, 800);
+    } catch (err) {
+      stopPolling();
+      setDownloadJob(null);
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not reach the media server. Please try again in a few seconds.'
+      );
+    }
   };
 
   return (
@@ -215,13 +316,41 @@ export function MediaDownloaderPage() {
 
           <button
             type="button"
-            disabled={!url.trim() || isOffline}
+            disabled={!url.trim() || isOffline || isDownloading}
             onClick={handleDownload}
             className="w-full h-12 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed"
           >
-            <Download className="w-4 h-4" />
-            Download {selectedType.toUpperCase()}
+            {isDownloading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Preparing {selectedType.toUpperCase()}... ({downloadJob?.progress ?? 0}%)
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                Download {selectedType.toUpperCase()}
+              </>
+            )}
           </button>
+
+          {downloadJob && (
+            <div className="space-y-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 p-3.5">
+              <div className="flex items-center justify-between text-xs font-medium">
+                <span className="text-slate-700 dark:text-slate-200">
+                  {downloadJob.stage}
+                </span>
+                <span className="tabular-nums text-blue-600 dark:text-blue-400">
+                  {downloadJob.progress}%
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                <div
+                  className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                  style={{ width: `${Math.max(4, downloadJob.progress)}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Supports public links from YouTube, Facebook, and Instagram Reels.

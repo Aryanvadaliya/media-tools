@@ -30,6 +30,24 @@ app.use(
 );
 app.use(express.json());
 
+type JobStatus = 'queued' | 'downloading' | 'processing' | 'ready' | 'error';
+
+interface DownloadJob {
+  id: string;
+  status: JobStatus;
+  progress: number;
+  stage: string;
+  format: 'mp4' | 'mp3';
+  jobDir: string;
+  filePath?: string;
+  fileName?: string;
+  error?: string;
+  cleanupTimer?: NodeJS.Timeout;
+}
+
+const jobs = new Map<string, DownloadJob>();
+const JOB_TTL_MS = 15 * 60 * 1000;
+
 function isValidMediaUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
@@ -48,6 +66,54 @@ function formatDuration(seconds?: number): string | undefined {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function buildYtDlpArgs(
+  url: string,
+  format: 'mp4' | 'mp3',
+  quality: string,
+  outputTemplate: string,
+  withProgress = false
+): string[] {
+  const args: string[] = ['--no-playlist', '--no-warnings'];
+  if (withProgress) {
+    args.push('--newline');
+  }
+  args.push('-o', outputTemplate);
+
+  if (format === 'mp3') {
+    const bitrate = ['128', '192', '320'].includes(quality) ? quality : '192';
+    args.push('-x', '--audio-format', 'mp3', '--audio-quality', `${bitrate}K`, url);
+  } else {
+    const maxHeight = ['360', '480', '720', '1080'].includes(quality) ? quality : '720';
+    args.push(
+      '-f',
+      `bestvideo[height<=${maxHeight}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxHeight}][ext=mp4]/best`,
+      '--merge-output-format',
+      'mp4',
+      url
+    );
+  }
+
+  return args;
+}
+
+async function cleanupJob(job: DownloadJob) {
+  if (job.cleanupTimer) {
+    clearTimeout(job.cleanupTimer);
+    job.cleanupTimer = undefined;
+  }
+  jobs.delete(job.id);
+  await fs.rm(job.jobDir, { recursive: true, force: true }).catch(() => {});
+}
+
+function scheduleJobCleanup(job: DownloadJob) {
+  if (job.cleanupTimer) {
+    clearTimeout(job.cleanupTimer);
+  }
+  job.cleanupTimer = setTimeout(() => {
+    void cleanupJob(job);
+  }, JOB_TTL_MS);
 }
 
 app.get('/health', (_req: Request, res: Response) => {
@@ -101,30 +167,7 @@ app.get('/api/media/download', async (req: Request, res: Response) => {
   };
 
   const outputTemplate = path.join(jobDir, '%(title).80s.%(ext)s');
-  const args: string[] = ['--no-playlist', '--no-warnings', '-o', outputTemplate];
-
-  if (format === 'mp3') {
-    const bitrate = ['128', '192', '320'].includes(quality) ? quality : '192';
-    args.push(
-      '-x',
-      '--audio-format',
-      'mp3',
-      '--audio-quality',
-      `${bitrate}K`,
-      url
-    );
-  } else {
-    const maxHeight = ['360', '480', '720', '1080'].includes(quality)
-      ? quality
-      : '720';
-    args.push(
-      '-f',
-      `bestvideo[height<=${maxHeight}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxHeight}][ext=mp4]/best`,
-      '--merge-output-format',
-      'mp4',
-      url
-    );
-  }
+  const args = buildYtDlpArgs(url, format, quality, outputTemplate);
 
   const proc = spawn('yt-dlp', args);
   let stderr = '';
@@ -190,6 +233,171 @@ app.get('/api/media/download', async (req: Request, res: Response) => {
       }
     }
   });
+});
+
+app.post('/api/media/jobs', async (req: Request, res: Response) => {
+  const url = String(req.body?.url || '').trim();
+  const format = req.body?.format === 'mp3' ? 'mp3' : 'mp4';
+  const quality = String(req.body?.quality || (format === 'mp3' ? '192' : '720'));
+
+  if (!isValidMediaUrl(url)) {
+    res.status(400).json({ error: 'Invalid media URL.' });
+    return;
+  }
+
+  const id = crypto.randomUUID();
+  const jobDir = path.join(os.tmpdir(), `media-${id}`);
+  await fs.mkdir(jobDir, { recursive: true });
+
+  const job: DownloadJob = {
+    id,
+    status: 'queued',
+    progress: 0,
+    stage: 'Starting download...',
+    format,
+    jobDir,
+  };
+  jobs.set(id, job);
+  scheduleJobCleanup(job);
+
+  const outputTemplate = path.join(jobDir, '%(title).80s.%(ext)s');
+  const args = buildYtDlpArgs(url, format, quality, outputTemplate, true);
+  const proc = spawn('yt-dlp', args);
+
+  let stdoutBuffer = '';
+  let stderr = '';
+
+  proc.stdout.on('data', (chunk) => {
+    stdoutBuffer += chunk.toString();
+    const lines = stdoutBuffer.split(/\r?\n/);
+    stdoutBuffer = lines.pop() || '';
+
+    for (const line of lines) {
+      const progressMatch = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+      if (progressMatch) {
+        const pct = Math.min(95, Math.max(0, Math.round(Number(progressMatch[1]))));
+        job.status = 'downloading';
+        job.progress = Math.max(job.progress, pct);
+        job.stage = 'Downloading media...';
+      } else if (
+        line.includes('[Merger]') ||
+        line.includes('[ExtractAudio]') ||
+        line.includes('[Fixup')
+      ) {
+        job.status = 'processing';
+        job.progress = Math.max(job.progress, 95);
+        job.stage =
+          format === 'mp3' ? 'Converting to MP3...' : 'Merging video & audio...';
+      }
+    }
+  });
+
+  proc.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  proc.on('error', async (err) => {
+    console.error('yt-dlp job spawn error:', err);
+    job.status = 'error';
+    job.error = 'Unable to process this media link right now.';
+    scheduleJobCleanup(job);
+  });
+
+  proc.on('close', async (code) => {
+    if (code !== 0) {
+      console.error('yt-dlp job failed:', stderr.trim());
+      job.status = 'error';
+      job.error = 'Could not download this media. Make sure the link is public and try again.';
+      scheduleJobCleanup(job);
+      return;
+    }
+
+    try {
+      const files = await fs.readdir(jobDir);
+      if (files.length === 0) {
+        job.status = 'error';
+        job.error = 'No output file generated.';
+        scheduleJobCleanup(job);
+        return;
+      }
+
+      job.fileName = files[0];
+      job.filePath = path.join(jobDir, files[0]);
+      job.status = 'ready';
+      job.progress = 100;
+      job.stage = 'Ready! Starting download...';
+      scheduleJobCleanup(job);
+    } catch (err) {
+      job.status = 'error';
+      job.error = err instanceof Error ? err.message : 'Failed to prepare file.';
+      scheduleJobCleanup(job);
+    }
+  });
+
+  res.status(202).json({
+    jobId: job.id,
+    status: job.status,
+    progress: job.progress,
+    stage: job.stage,
+  });
+});
+
+app.get('/api/media/jobs/:jobId', (req: Request, res: Response) => {
+  const job = jobs.get(String(req.params.jobId));
+  if (!job) {
+    res.status(404).json({ error: 'Download job not found or expired.' });
+    return;
+  }
+
+  res.json({
+    jobId: job.id,
+    status: job.status,
+    progress: job.progress,
+    stage: job.stage,
+    fileName: job.fileName,
+    error: job.error,
+  });
+});
+
+app.get('/api/media/jobs/:jobId/file', async (req: Request, res: Response) => {
+  const job = jobs.get(String(req.params.jobId));
+  if (!job) {
+    res.status(404).json({ error: 'Download job not found or expired.' });
+    return;
+  }
+  if (job.status !== 'ready' || !job.filePath || !job.fileName) {
+    res.status(409).json({ error: 'File is not ready yet.' });
+    return;
+  }
+
+  try {
+    const stat = await fs.stat(job.filePath);
+    res.setHeader(
+      'Content-Type',
+      job.format === 'mp3' ? 'audio/mpeg' : 'video/mp4'
+    );
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename*=UTF-8''${encodeURIComponent(job.fileName)}`
+    );
+
+    const stream = createReadStream(job.filePath);
+    const finalize = () => {
+      void cleanupJob(job);
+    };
+    stream.on('close', finalize);
+    stream.on('error', finalize);
+    res.on('close', finalize);
+    stream.pipe(res);
+  } catch (err) {
+    await cleanupJob(job);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to stream file.',
+      });
+    }
+  }
 });
 
 app.listen(PORT, () => {
