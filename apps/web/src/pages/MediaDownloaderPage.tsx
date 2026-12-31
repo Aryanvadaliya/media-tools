@@ -37,7 +37,9 @@ export function MediaDownloaderPage() {
   const [selectedQuality, setSelectedQuality] = useState('720');
   const [error, setError] = useState<string | null>(null);
   const [downloadJob, setDownloadJob] = useState<DownloadJobState | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const lastFetchedUrlRef = useRef<string>('');
+  const infoAbortRef = useRef<AbortController | null>(null);
 
   const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
   const isDownloading =
@@ -46,15 +48,18 @@ export function MediaDownloaderPage() {
       downloadJob.status === 'downloading' ||
       downloadJob.status === 'processing');
 
-  const stopPolling = () => {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
+  const stopEvents = () => {
+    if (eventSourceRef.current !== null) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
     }
   };
 
   useEffect(() => {
-    return () => stopPolling();
+    return () => {
+      stopEvents();
+      infoAbortRef.current?.abort();
+    };
   }, []);
 
   const triggerFileDownload = (jobId: string) => {
@@ -66,9 +71,31 @@ export function MediaDownloaderPage() {
     link.remove();
   };
 
-  const handleFetchInfo = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!url.trim()) return;
+  const prewarmJob = async (
+    targetUrl: string,
+    format: 'mp4' | 'm4a' | 'mp3',
+    quality: string
+  ) => {
+    try {
+      await fetch(`${API_BASE}/api/media/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: targetUrl, format, quality }),
+      });
+    } catch {
+      // Background pre-warm is best-effort
+    }
+  };
+
+  const fetchInfoForUrl = async (rawUrl: string) => {
+    const trimmed = rawUrl.trim();
+    if (!trimmed || isOffline) return;
+
+    infoAbortRef.current?.abort();
+    const controller = new AbortController();
+    infoAbortRef.current = controller;
+
+    lastFetchedUrlRef.current = trimmed;
     setLoadingInfo(true);
     setError(null);
     setInfo(null);
@@ -77,7 +104,8 @@ export function MediaDownloaderPage() {
       const res = await fetch(`${API_BASE}/api/media/info`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: url.trim() }),
+        body: JSON.stringify({ url: trimmed }),
+        signal: controller.signal,
       });
 
       const data = await res.json();
@@ -85,20 +113,55 @@ export function MediaDownloaderPage() {
         throw new Error(data.error || 'Failed to fetch media info.');
       }
       setInfo(data);
+      void prewarmJob(trimmed, selectedType, selectedQuality);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      lastFetchedUrlRef.current = '';
       setError(
         err instanceof Error
           ? err.message
           : 'Could not reach the media server. Please try again in a few seconds.'
       );
     } finally {
-      setLoadingInfo(false);
+      if (infoAbortRef.current === controller) {
+        setLoadingInfo(false);
+      }
     }
+  };
+
+  useEffect(() => {
+    const trimmed = url.trim();
+    if (!trimmed || isOffline || trimmed === lastFetchedUrlRef.current) {
+      return;
+    }
+    let isValidHttp = false;
+    try {
+      const parsed = new URL(trimmed);
+      isValidHttp =
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        Boolean(parsed.hostname);
+    } catch {
+      isValidHttp = false;
+    }
+    if (!isValidHttp) return;
+
+    const timer = window.setTimeout(() => {
+      void fetchInfoForUrl(trimmed);
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [url, isOffline]);
+
+  const handleFetchInfo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await fetchInfoForUrl(url);
   };
 
   const handleDownload = async () => {
     if (!url.trim() || isDownloading) return;
-    stopPolling();
+    stopEvents();
     setError(null);
     setDownloadJob({
       jobId: '',
@@ -136,38 +199,36 @@ export function MediaDownloaderPage() {
         return;
       }
 
-      pollTimerRef.current = window.setInterval(async () => {
-        try {
-          const statusRes = await fetch(
-            `${API_BASE}/api/media/jobs/${encodeURIComponent(jobId)}`
-          );
-          const statusData = await statusRes.json();
-          if (!statusRes.ok) {
-            throw new Error(statusData.error || 'Download status check failed.');
-          }
+      const events = new EventSource(
+        `${API_BASE}/api/media/jobs/${encodeURIComponent(jobId)}/events`
+      );
+      eventSourceRef.current = events;
 
+      events.onmessage = (event) => {
+        try {
+          const statusData = JSON.parse(event.data) as DownloadJobState;
           setDownloadJob(statusData);
 
           if (statusData.status === 'ready') {
-            stopPolling();
+            stopEvents();
             triggerFileDownload(jobId);
           } else if (statusData.status === 'error') {
-            stopPolling();
+            stopEvents();
             setError(statusData.error || 'Could not download this media.');
             setDownloadJob(null);
           }
-        } catch (pollErr) {
-          stopPolling();
-          setError(
-            pollErr instanceof Error
-              ? pollErr.message
-              : 'Lost connection while preparing your download.'
-          );
-          setDownloadJob(null);
+        } catch {
+          // Ignore malformed event payload
         }
-      }, 800);
+      };
+
+      events.onerror = () => {
+        stopEvents();
+        setError('Lost connection while preparing your download.');
+        setDownloadJob(null);
+      };
     } catch (err) {
-      stopPolling();
+      stopEvents();
       setDownloadJob(null);
       setError(
         err instanceof Error

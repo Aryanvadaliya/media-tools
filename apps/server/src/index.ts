@@ -58,6 +58,7 @@ interface CachedMediaInfo {
 
 interface DownloadJob {
   id: string;
+  key: string;
   status: JobStatus;
   progress: number;
   stage: string;
@@ -69,12 +70,48 @@ interface DownloadJob {
   directHeaders?: Record<string, string>;
   error?: string;
   cleanupTimer?: NodeJS.Timeout;
+  listeners: Set<(job: DownloadJob) => void>;
 }
 
 const jobs = new Map<string, DownloadJob>();
+const jobsByKey = new Map<string, string>();
 const infoCache = new Map<string, CachedMediaInfo>();
+const inFlightInfo = new Map<string, Promise<CachedMediaInfo>>();
 const JOB_TTL_MS = 15 * 60 * 1000;
 const INFO_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const TRACKING_PARAMS = [
+  'si',
+  'igsh',
+  'igshid',
+  'fbclid',
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_term',
+  'utm_content',
+  'feature',
+];
+
+function normalizeMediaUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.hostname === 'youtu.be') {
+      const videoId = parsed.pathname.replace(/^\/+/, '').split('/')[0];
+      if (videoId) {
+        const canonical = new URL('https://www.youtube.com/watch');
+        canonical.searchParams.set('v', videoId);
+        return canonical.toString();
+      }
+    }
+    for (const param of TRACKING_PARAMS) {
+      parsed.searchParams.delete(param);
+    }
+    return parsed.toString();
+  } catch {
+    return raw.trim();
+  }
+}
 
 function isValidMediaUrl(raw: string): boolean {
   try {
@@ -104,10 +141,17 @@ function buildYtDlpArgs(
   withProgress = false
 ): string[] {
   const args: string[] = [
+    '-4',
     '--no-playlist',
     '--no-warnings',
+    '--socket-timeout',
+    '10',
+    '--extractor-retries',
+    '1',
     '--concurrent-fragments',
-    '4',
+    '8',
+    '--http-chunk-size',
+    '10M',
   ];
   if (withProgress) {
     args.push('--newline');
@@ -116,7 +160,22 @@ function buildYtDlpArgs(
 
   if (format === 'mp3') {
     const bitrate = ['128', '192', '320'].includes(quality) ? quality : '192';
-    args.push('-x', '--audio-format', 'mp3', '--audio-quality', `${bitrate}K`, url);
+    const audioSelector =
+      bitrate === '320'
+        ? 'bestaudio'
+        : `bestaudio[abr<=${bitrate}]/bestaudio`;
+    args.push(
+      '-f',
+      audioSelector,
+      '-x',
+      '--audio-format',
+      'mp3',
+      '--audio-quality',
+      `${bitrate}K`,
+      '--postprocessor-args',
+      'ffmpeg:-threads 0',
+      url
+    );
   } else if (format === 'm4a') {
     args.push('-f', 'bestaudio[ext=m4a]/bestaudio', url);
   } else {
@@ -183,10 +242,9 @@ function findDirectStream(
       (f) =>
         isProgressive(f) &&
         f.ext === 'mp4' &&
-        f.vcodec &&
         f.vcodec !== 'none' &&
-        f.acodec &&
         f.acodec !== 'none' &&
+        Boolean(f.vcodec || f.height) &&
         (f.height ?? 0) <= maxHeight
     )
     .sort(
@@ -203,12 +261,22 @@ function findDirectStream(
   };
 }
 
+function notifyJobListeners(job: DownloadJob) {
+  for (const listener of job.listeners) {
+    listener(job);
+  }
+}
+
 async function cleanupJob(job: DownloadJob) {
   if (job.cleanupTimer) {
     clearTimeout(job.cleanupTimer);
     job.cleanupTimer = undefined;
   }
+  job.listeners.clear();
   jobs.delete(job.id);
+  if (jobsByKey.get(job.key) === job.id) {
+    jobsByKey.delete(job.key);
+  }
   await fs.rm(job.jobDir, { recursive: true, force: true }).catch(() => {});
 }
 
@@ -226,11 +294,12 @@ app.get('/health', (_req: Request, res: Response) => {
 });
 
 app.post('/api/media/info', async (req: Request, res: Response) => {
-  const url = String(req.body?.url || '').trim();
-  if (!isValidMediaUrl(url)) {
+  const rawUrl = String(req.body?.url || '').trim();
+  if (!isValidMediaUrl(rawUrl)) {
     res.status(400).json({ error: 'Please provide a valid HTTP/HTTPS URL.' });
     return;
   }
+  const url = normalizeMediaUrl(rawUrl);
 
   const cached = infoCache.get(url);
   if (cached && cached.expiresAt > Date.now()) {
@@ -244,23 +313,48 @@ app.post('/api/media/info', async (req: Request, res: Response) => {
   }
 
   try {
-    const { stdout } = await execFileAsync(
-      'yt-dlp',
-      ['--dump-single-json', '--no-warnings', '--no-playlist', url],
-      { maxBuffer: 10 * 1024 * 1024 }
-    );
+    let pending = inFlightInfo.get(url);
+    if (!pending) {
+      pending = (async () => {
+        const { stdout } = await execFileAsync(
+          'yt-dlp',
+          [
+            '-4',
+            '--dump-single-json',
+            '--no-warnings',
+            '--no-playlist',
+            '--socket-timeout',
+            '10',
+            '--extractor-retries',
+            '1',
+            '--extractor-args',
+            'youtube:player_skip=webpage,configs',
+            url,
+          ],
+          { maxBuffer: 10 * 1024 * 1024 }
+        );
 
-    const data = JSON.parse(stdout);
-    const entry: CachedMediaInfo = {
-      title: data.title || 'Untitled Media',
-      thumbnail: data.thumbnail,
-      duration: formatDuration(data.duration),
-      extractor: data.extractor_key || data.extractor || 'Video',
-      formats: Array.isArray(data.formats) ? data.formats : [],
-      expiresAt: Date.now() + INFO_CACHE_TTL_MS,
-    };
-    infoCache.set(url, entry);
+        const data = JSON.parse(stdout);
+        const entry: CachedMediaInfo = {
+          title: data.title || 'Untitled Media',
+          thumbnail: data.thumbnail,
+          duration: formatDuration(data.duration),
+          extractor: data.extractor_key || data.extractor || 'Video',
+          formats: Array.isArray(data.formats) ? data.formats : [],
+          expiresAt: Date.now() + INFO_CACHE_TTL_MS,
+        };
+        infoCache.set(url, entry);
+        return entry;
+      })();
+      inFlightInfo.set(url, pending);
+      pending.finally(() => {
+        if (inFlightInfo.get(url) === pending) {
+          inFlightInfo.delete(url);
+        }
+      });
+    }
 
+    const entry = await pending;
     res.json({
       title: entry.title,
       thumbnail: entry.thumbnail,
@@ -364,7 +458,7 @@ app.get('/api/media/download', async (req: Request, res: Response) => {
 });
 
 app.post('/api/media/jobs', async (req: Request, res: Response) => {
-  const url = String(req.body?.url || '').trim();
+  const rawUrl = String(req.body?.url || '').trim();
   const format: MediaFormatType =
     req.body?.format === 'mp3'
       ? 'mp3'
@@ -373,9 +467,26 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
         : 'mp4';
   const quality = String(req.body?.quality || (format === 'mp3' ? '192' : '720'));
 
-  if (!isValidMediaUrl(url)) {
+  if (!isValidMediaUrl(rawUrl)) {
     res.status(400).json({ error: 'Invalid media URL.' });
     return;
+  }
+  const url = normalizeMediaUrl(rawUrl);
+  const jobKey = `${url}|${format}|${quality}`;
+
+  const existingJobId = jobsByKey.get(jobKey);
+  if (existingJobId) {
+    const existing = jobs.get(existingJobId);
+    if (existing && existing.status !== 'error') {
+      scheduleJobCleanup(existing);
+      res.status(202).json({
+        jobId: existing.id,
+        status: existing.status,
+        progress: existing.progress,
+        stage: existing.stage,
+      });
+      return;
+    }
   }
 
   const id = crypto.randomUUID();
@@ -385,6 +496,7 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
   if (direct) {
     const job: DownloadJob = {
       id,
+      key: jobKey,
       status: 'ready',
       progress: 100,
       stage: 'Ready! Starting download...',
@@ -393,8 +505,10 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
       fileName: direct.fileName,
       directUrl: direct.url,
       directHeaders: direct.headers,
+      listeners: new Set(),
     };
     jobs.set(id, job);
+    jobsByKey.set(jobKey, id);
     scheduleJobCleanup(job);
 
     res.status(202).json({
@@ -410,13 +524,16 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
 
   const job: DownloadJob = {
     id,
+    key: jobKey,
     status: 'queued',
     progress: 0,
     stage: 'Starting download...',
     format,
     jobDir,
+    listeners: new Set(),
   };
   jobs.set(id, job);
+  jobsByKey.set(jobKey, id);
   scheduleJobCleanup(job);
 
   const outputTemplate = path.join(jobDir, '%(title).80s.%(ext)s');
@@ -435,18 +552,26 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
       const progressMatch = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
       if (progressMatch) {
         const pct = Math.min(95, Math.max(0, Math.round(Number(progressMatch[1]))));
-        job.status = 'downloading';
-        job.progress = Math.max(job.progress, pct);
-        job.stage = 'Downloading media...';
+        const nextProgress = Math.max(job.progress, pct);
+        if (job.status !== 'downloading' || nextProgress !== job.progress) {
+          job.status = 'downloading';
+          job.progress = nextProgress;
+          job.stage = 'Downloading media...';
+          notifyJobListeners(job);
+        }
       } else if (
         line.includes('[Merger]') ||
         line.includes('[ExtractAudio]') ||
         line.includes('[Fixup')
       ) {
-        job.status = 'processing';
-        job.progress = Math.max(job.progress, 95);
-        job.stage =
+        const nextStage =
           format === 'mp3' ? 'Converting to MP3...' : 'Merging video & audio...';
+        if (job.status !== 'processing' || job.stage !== nextStage) {
+          job.status = 'processing';
+          job.progress = Math.max(job.progress, 95);
+          job.stage = nextStage;
+          notifyJobListeners(job);
+        }
       }
     }
   });
@@ -459,6 +584,7 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
     console.error('yt-dlp job spawn error:', err);
     job.status = 'error';
     job.error = 'Unable to process this media link right now.';
+    notifyJobListeners(job);
     scheduleJobCleanup(job);
   });
 
@@ -467,6 +593,7 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
       console.error('yt-dlp job failed:', stderr.trim());
       job.status = 'error';
       job.error = 'Could not download this media. Make sure the link is public and try again.';
+      notifyJobListeners(job);
       scheduleJobCleanup(job);
       return;
     }
@@ -476,6 +603,7 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
       if (files.length === 0) {
         job.status = 'error';
         job.error = 'No output file generated.';
+        notifyJobListeners(job);
         scheduleJobCleanup(job);
         return;
       }
@@ -485,10 +613,12 @@ app.post('/api/media/jobs', async (req: Request, res: Response) => {
       job.status = 'ready';
       job.progress = 100;
       job.stage = 'Ready! Starting download...';
+      notifyJobListeners(job);
       scheduleJobCleanup(job);
     } catch (err) {
       job.status = 'error';
       job.error = err instanceof Error ? err.message : 'Failed to prepare file.';
+      notifyJobListeners(job);
       scheduleJobCleanup(job);
     }
   });
@@ -515,6 +645,45 @@ app.get('/api/media/jobs/:jobId', (req: Request, res: Response) => {
     stage: job.stage,
     fileName: job.fileName,
     error: job.error,
+  });
+});
+
+app.get('/api/media/jobs/:jobId/events', (req: Request, res: Response) => {
+  const job = jobs.get(String(req.params.jobId));
+  if (!job) {
+    res.status(404).json({ error: 'Download job not found or expired.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const sendUpdate = (current: DownloadJob) => {
+    const payload = JSON.stringify({
+      jobId: current.id,
+      status: current.status,
+      progress: current.progress,
+      stage: current.stage,
+      fileName: current.fileName,
+      error: current.error,
+    });
+    res.write(`data: ${payload}\n\n`);
+    if (current.status === 'ready' || current.status === 'error') {
+      job.listeners.delete(sendUpdate);
+      res.end();
+    }
+  };
+
+  sendUpdate(job);
+  if (job.status === 'ready' || job.status === 'error') {
+    return;
+  }
+
+  job.listeners.add(sendUpdate);
+  req.on('close', () => {
+    job.listeners.delete(sendUpdate);
   });
 });
 
