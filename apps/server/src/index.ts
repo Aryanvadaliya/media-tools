@@ -9,6 +9,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
+import {
+  extractSocialImages,
+  isLikelyPhotoOnlyUrl,
+  isSocialUrl,
+  type ExtractedImageItem,
+} from './socialImages.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -52,6 +58,8 @@ interface CachedMediaInfo {
   thumbnail?: string;
   duration?: string;
   extractor: string;
+  mediaType: 'video' | 'image';
+  images: ExtractedImageItem[];
   formats: YtDlpFormat[];
   expiresAt: number;
 }
@@ -77,8 +85,19 @@ const jobs = new Map<string, DownloadJob>();
 const jobsByKey = new Map<string, string>();
 const infoCache = new Map<string, CachedMediaInfo>();
 const inFlightInfo = new Map<string, Promise<CachedMediaInfo>>();
+const allowedProxyImages = new Map<string, number>();
 const JOB_TTL_MS = 15 * 60 * 1000;
 const INFO_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function registerProxyImages(images: ExtractedImageItem[], expiresAt: number) {
+  const now = Date.now();
+  for (const [key, exp] of allowedProxyImages) {
+    if (exp < now) allowedProxyImages.delete(key);
+  }
+  for (const img of images) {
+    allowedProxyImages.set(img.url, expiresAt);
+  }
+}
 
 const TRACKING_PARAMS = [
   'si',
@@ -293,6 +312,54 @@ app.get('/health', (_req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+function serializeInfoResponse(entry: CachedMediaInfo) {
+  return {
+    title: entry.title,
+    thumbnail: entry.thumbnail,
+    duration: entry.duration,
+    extractor: entry.extractor,
+    mediaType: entry.mediaType,
+    images: entry.images,
+  };
+}
+
+async function fetchYtDlpMediaInfo(url: string): Promise<CachedMediaInfo> {
+  const { stdout } = await execFileAsync(
+    'yt-dlp',
+    [
+      '-4',
+      '--dump-single-json',
+      '--no-warnings',
+      '--no-playlist',
+      '--socket-timeout',
+      '10',
+      '--extractor-retries',
+      '1',
+      '--extractor-args',
+      'youtube:player_skip=webpage,configs',
+      url,
+    ],
+    { maxBuffer: 10 * 1024 * 1024 }
+  );
+
+  const data = JSON.parse(stdout);
+  const expiresAt = Date.now() + INFO_CACHE_TTL_MS;
+  const images: ExtractedImageItem[] = data.thumbnail
+    ? [{ url: String(data.thumbnail) }]
+    : [];
+
+  return {
+    title: data.title || 'Untitled Media',
+    thumbnail: data.thumbnail,
+    duration: formatDuration(data.duration),
+    extractor: data.extractor_key || data.extractor || 'Video',
+    mediaType: 'video',
+    images,
+    formats: Array.isArray(data.formats) ? data.formats : [],
+    expiresAt,
+  };
+}
+
 app.post('/api/media/info', async (req: Request, res: Response) => {
   const rawUrl = String(req.body?.url || '').trim();
   if (!isValidMediaUrl(rawUrl)) {
@@ -303,12 +370,8 @@ app.post('/api/media/info', async (req: Request, res: Response) => {
 
   const cached = infoCache.get(url);
   if (cached && cached.expiresAt > Date.now()) {
-    res.json({
-      title: cached.title,
-      thumbnail: cached.thumbnail,
-      duration: cached.duration,
-      extractor: cached.extractor,
-    });
+    registerProxyImages(cached.images, cached.expiresAt);
+    res.json(serializeInfoResponse(cached));
     return;
   }
 
@@ -316,33 +379,48 @@ app.post('/api/media/info', async (req: Request, res: Response) => {
     let pending = inFlightInfo.get(url);
     if (!pending) {
       pending = (async () => {
-        const { stdout } = await execFileAsync(
-          'yt-dlp',
-          [
-            '-4',
-            '--dump-single-json',
-            '--no-warnings',
-            '--no-playlist',
-            '--socket-timeout',
-            '10',
-            '--extractor-retries',
-            '1',
-            '--extractor-args',
-            'youtube:player_skip=webpage,configs',
-            url,
-          ],
-          { maxBuffer: 10 * 1024 * 1024 }
-        );
+        let entry: CachedMediaInfo | null = null;
 
-        const data = JSON.parse(stdout);
-        const entry: CachedMediaInfo = {
-          title: data.title || 'Untitled Media',
-          thumbnail: data.thumbnail,
-          duration: formatDuration(data.duration),
-          extractor: data.extractor_key || data.extractor || 'Video',
-          formats: Array.isArray(data.formats) ? data.formats : [],
-          expiresAt: Date.now() + INFO_CACHE_TTL_MS,
-        };
+        if (isLikelyPhotoOnlyUrl(url)) {
+          const social = await extractSocialImages(url);
+          if (social && social.images.length > 0) {
+            entry = {
+              title: social.title,
+              thumbnail: social.images[0].url,
+              extractor: social.extractor,
+              mediaType: 'image',
+              images: social.images,
+              formats: [],
+              expiresAt: Date.now() + INFO_CACHE_TTL_MS,
+            };
+          }
+        }
+
+        if (!entry) {
+          try {
+            entry = await fetchYtDlpMediaInfo(url);
+          } catch (ytErr) {
+            if (isSocialUrl(url)) {
+              const social = await extractSocialImages(url);
+              if (social && social.images.length > 0) {
+                entry = {
+                  title: social.title,
+                  thumbnail: social.images[0].url,
+                  extractor: social.extractor,
+                  mediaType: 'image',
+                  images: social.images,
+                  formats: [],
+                  expiresAt: Date.now() + INFO_CACHE_TTL_MS,
+                };
+              }
+            }
+            if (!entry) {
+              throw ytErr;
+            }
+          }
+        }
+
+        registerProxyImages(entry.images, entry.expiresAt);
         infoCache.set(url, entry);
         return entry;
       })();
@@ -355,17 +433,104 @@ app.post('/api/media/info', async (req: Request, res: Response) => {
     }
 
     const entry = await pending;
-    res.json({
-      title: entry.title,
-      thumbnail: entry.thumbnail,
-      duration: entry.duration,
-      extractor: entry.extractor,
-    });
+    res.json(serializeInfoResponse(entry));
   } catch (err) {
-    console.error('yt-dlp info error:', err);
+    console.error('media info error:', err);
     res.status(500).json({
       error: 'Could not fetch media details. Make sure the link is public and try again.',
     });
+  }
+});
+
+app.get('/api/media/image', async (req: Request, res: Response) => {
+  const imageUrl = String(req.query.url || '').trim();
+  const shouldDownload =
+    req.query.download === '1' || req.query.download === 'true';
+  const requestedName = String(req.query.filename || '').trim();
+
+  if (!isValidMediaUrl(imageUrl)) {
+    res.status(400).json({ error: 'Invalid image URL.' });
+    return;
+  }
+
+  const expiresAt = allowedProxyImages.get(imageUrl);
+  if (!expiresAt || expiresAt < Date.now()) {
+    res.status(403).json({
+      error: 'Image link expired or not authorized. Please fetch media info again.',
+    });
+    return;
+  }
+
+  try {
+    const upstream = await fetch(imageUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+      },
+      redirect: 'follow',
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      res.status(502).json({ error: 'Upstream image is unavailable.' });
+      return;
+    }
+
+    const rawType = upstream.headers.get('content-type') || 'image/jpeg';
+    const contentType = rawType.split(';')[0].trim().toLowerCase();
+    if (
+      !contentType.startsWith('image/') &&
+      contentType !== 'application/octet-stream'
+    ) {
+      res.status(415).json({ error: 'Upstream URL did not return an image.' });
+      return;
+    }
+
+    const ext =
+      contentType === 'image/png'
+        ? 'png'
+        : contentType === 'image/webp'
+          ? 'webp'
+          : contentType === 'image/gif'
+            ? 'gif'
+            : 'jpg';
+
+    res.setHeader(
+      'Content-Type',
+      contentType.startsWith('image/') ? contentType : 'image/jpeg'
+    );
+    res.setHeader('Cache-Control', 'private, max-age=600');
+
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) {
+      res.setHeader('Content-Length', contentLength);
+    }
+
+    if (shouldDownload) {
+      const baseName = requestedName.replace(/\.(jpg|jpeg|png|webp|gif)$/i, '');
+      const fileName = sanitizeFileName(baseName || 'image', ext);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`
+      );
+    }
+
+    const stream = Readable.fromWeb(
+      upstream.body as unknown as NodeReadableStream
+    );
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else {
+        res.end();
+      }
+    });
+    stream.pipe(res);
+  } catch (err) {
+    console.error('image proxy error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Failed to fetch image.' });
+    }
   }
 });
 

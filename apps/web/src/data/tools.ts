@@ -157,9 +157,9 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     id: 'media-downloader',
-    title: 'Video & MP3 Downloader',
+    title: 'Video, MP3 & Image Downloader',
     description:
-      'Download MP4 videos or MP3 audio from YouTube, Facebook, and Instagram Reels.',
+      'Download MP4 videos, MP3 audio, or post images from YouTube, Facebook, and Instagram.',
     path: '/media-downloader',
     category: 'media',
     offline: false,
